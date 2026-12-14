@@ -18,7 +18,9 @@ Optional: right-click `ArtSafe.exe` → Show more options → Send to → Deskto
 - Unsaved work: Photoshop secretly saves a recovery copy of each open document every few minutes (in `%APPDATA%\Adobe\Adobe Photoshop <version>\AutoRecover`), overwrites it each time, and deletes it when the document closes. ArtSafe keeps every one of those copies under **Unsaved work** for 14 days, so work that was never saved, or that was saved over, can be recovered. In Photoshop, set Edit → Preferences → File Handling → "Automatically Save Recovery Information Every" to **5 minutes**. Clip Studio's backup folder (`%APPDATA%\CELSYSUserData`) is kept the same way. These copies stay on the PC and aren't uploaded to the cloud.
 - Deleted or renamed files are noticed. Deleted ones show up under **Deleted files**, and Windows shows a notification.
 - **Restore** first saves the current file as a version, so a restore can always be undone.
-- Old versions: every version is kept for 7 days, then one per day for 90 days. The newest copy of each file is always kept. All of this can be changed in Settings.
+- ArtSafe keeps the latest copy of each active file. When you overwrite a drawing, the previous copy stays protected for another 7 days by default, even if you last worked on it months ago. After that, ArtSafe keeps up to one copy per day for backups up to 90 days old. Deleted files and auto-saves have separate expiration settings.
+- **Backup size target** in Settings can shorten older history. ArtSafe warns when the target is reached and allows recent work to exceed it. Choose **Remove size limit** to keep history according to age alone. When upgrading from 1.0.3 or earlier, ArtSafe turns off an old limit once if the vault already meets or exceeds it. The disk space safeguard stays on.
+- Cleanup refreshes the open list and records each removed version's ID, file and reason in the local log. If a copy expires while a dialog is open, ArtSafe asks you to check the remaining versions before you try again.
 - Backups: `%LOCALAPPDATA%\ArtSafe\Vault`. Settings: `%APPDATA%\ArtSafe\config.json`.
 - Cloud copy: if OneDrive is set up, the newest copy of every file is also placed in `OneDrive\ArtSafe Backup`, and OneDrive uploads it. Deletions are never copied there. Any other synced folder (Google Drive, Dropbox) can be chosen in Settings.
 - Safety: ArtSafe only ever reads her files. The only times it writes to her folders are a Restore or "Save as a copy", and both back up whatever is there first. It pauses backups if fewer than 5 GB (or 5% of the disk) would be left free, so Photoshop can always save. It skips OneDrive "online-only" files, so nothing gets downloaded. It doesn't treat an unplugged drive as deleted files. Previews of huge files use the small preview stored inside the file, to save memory. If Photoshop ever fails to keep a snapshot as a separate copy, automatic snapshots switch off and she's told what to do.
@@ -30,7 +32,7 @@ only installed if they're signed with the private key in `%USERPROFILE%\.artsafe
 (never commit or share it; without it you can't publish updates, so back it up somewhere safe).
 Updates install as soon as they are downloaded: right away if the window is closed, otherwise after a 60-second
 notice (never while another ArtSafe dialog is open). ArtSafe then restarts by itself. If installing fails, the
-old version is put back. Her backups and settings live in AppData and are never touched by updates.
+old version is put back. The installer leaves the vault and settings in place. The new app may migrate settings as described above.
 Note: the ArtSafe folder must be somewhere she can write to (e.g. Documents), not Program Files.
 
 To publish a new version:
@@ -50,7 +52,7 @@ powershell -ExecutionPolicy Bypass -File release.ps1 -Version 1.0.1 -Notes "What
 ## Development
 ```
 python -m venv .venv
-.venv\Scripts\pip install PySide6 watchdog Pillow psd-tools pywin32 pyinstaller pytest
+.venv\Scripts\pip install PySide6 watchdog Pillow psd-tools pywin32 pyinstaller pytest cryptography
 .venv\Scripts\python main.py          # run from source
 .venv\Scripts\python -m pytest tests  # tests
 .venv\Scripts\python tests\screenshots.py  # render screens with sample data

@@ -83,9 +83,10 @@ class Config:
     keep_daily_days: int = 90
     # Last copy of a deleted file is kept this long (days) after it was deleted.
     keep_deleted_days: int = 365
-    # Soft cap on vault size in GB (0 = no cap). Oldest extra versions go first;
-    # the newest copy of every file is never removed by this cap.
+    # Soft cap on older history. Newest copies and recent changes take priority.
     max_vault_gb: float = 0
+    limit_reviewed: bool = True
+    retired_limit_gb: float = 0
     # Keep the hidden auto-save copies Photoshop / Clip Studio make of open documents.
     capture_autosaves: bool = True
     keep_autosave_days: int = 14
@@ -111,6 +112,7 @@ class Config:
         if p.exists():
             try:
                 data = json.loads(p.read_text(encoding="utf-8"))
+                cfg.limit_reviewed = "limit_reviewed" in data
                 for k, v in data.items():
                     if hasattr(cfg, k):
                         setattr(cfg, k, v)
@@ -132,6 +134,17 @@ class Config:
             if ext not in cfg.extensions:
                 cfg.extensions.append(ext)
         return cfg
+
+    def review_legacy_limit(self, used_bytes: int) -> bool:
+        """Retire an already exhausted pre-1.0.4 limit once, before the first cleanup."""
+        if self.limit_reviewed:
+            return False
+        self.limit_reviewed = True
+        if self.max_vault_gb > 0 and used_bytes >= self.max_vault_gb * 1024**3:
+            self.retired_limit_gb = self.max_vault_gb
+            self.max_vault_gb = 0
+        self.save()
+        return bool(self.retired_limit_gb)
 
     def active_extensions(self) -> set[str]:
         exts = set(self.extensions) | set(REQUIRED_EXTENSIONS)

@@ -38,12 +38,14 @@ class Engine:
         on_backup: Callable[[VersionRow], None] = lambda v: None,
         on_deleted: Callable[[FileRow], None] = lambda f: None,
         on_status: Callable[[str], None] = lambda s: None,
+        on_cleanup: Callable[[], None] = lambda: None,
     ):
         self.cfg = cfg
         self.vault = vault
         self.on_backup = on_backup
         self.on_deleted = on_deleted
         self.on_status = on_status
+        self.on_cleanup = on_cleanup
         self._pending: dict[str, tuple[float, float]] = {}  # path -> (last event, first event)
         self._plock = threading.Lock()
         self._stop = threading.Event()
@@ -143,6 +145,13 @@ class Engine:
             self.queue(p)
 
     # ---------- worker ----------
+    def _cleanup(self) -> int:
+        try:
+            return self.vault.prune()
+        finally:
+            # The index may already have changed even if garbage collection failed.
+            self.on_cleanup()
+
     def _run(self) -> None:
         last_scan = 0.0
         last_prune = 0.0
@@ -155,7 +164,7 @@ class Engine:
                 last_scan = time.time()
             if time.time() - last_prune > PRUNE_SECONDS:
                 try:
-                    removed = self.vault.prune()
+                    removed = self._cleanup()
                     copied = self.vault.sync_cloud_all()
                     log.info("Cleanup removed %d old versions; cloud catch-up copied %d files", removed, copied)
                 except Exception:
@@ -166,8 +175,8 @@ class Engine:
                 cap = self.cfg.max_vault_gb
                 try:
                     if cap and self.vault.stats()["bytes"] > cap * 1024**3:
-                        log.info("Backups are over the %s GB limit; removing oldest versions", cap)
-                        self.vault.prune()
+                        removed = self._cleanup()
+                        log.info("Checked %s GB limit, removed %d eligible versions", cap, removed)
                 except Exception:
                     log.exception("Size-limit cleanup failed")
             self.process_pending()
@@ -242,7 +251,7 @@ class Engine:
         if time.time() - self._last_full_prune > 600:
             self._last_full_prune = time.time()
             try:
-                self.vault.prune()
+                self._cleanup()
             except Exception:
                 log.exception("Cleanup while disk full failed")
         self.queue(path, delay=300)

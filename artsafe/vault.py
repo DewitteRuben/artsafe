@@ -40,6 +40,10 @@ class DiskFull(Exception):
     """Not enough free space left to safely make a backup."""
 
 
+class VersionUnavailable(ValueError):
+    """The selected entry changed or disappeared while the list was open."""
+
+
 @dataclass
 class FileRow:
     id: int
@@ -89,6 +93,7 @@ class Vault:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.lock = threading.RLock()
+        self.last_limit_hit = 0.0
         self._open(Path(cfg.vault_dir))
 
     def _open(self, root: Path) -> None:
@@ -250,6 +255,8 @@ class Vault:
                 os.replace(tmp, dest)
             else:  # backups were moved to another drive while this file was being copied
                 shutil.move(str(tmp), str(dest))
+            # A scan, restore or cleanup can change the index during a large copy.
+            row = self.db.execute("SELECT id FROM files WHERE path_key=?", (key,)).fetchone()
             if row is None:
                 cur = self.db.execute(
                     "INSERT INTO files(path, path_key, last_size, last_mtime, kind, app) VALUES(?,?,?,?,?,?)",
@@ -267,26 +274,22 @@ class Vault:
                 (file_id,),
             ).fetchone()
             if latest and latest[0] == blob:
-                self.db.commit()
-                same = True
+                version = None
             else:
-                same = False
-        if same:
+                cur = self.db.execute(
+                    "INSERT INTO versions(file_id, blob, size, backed_up_at, reason, saved_at) VALUES(?,?,?,?,?,?)",
+                    (file_id, blob, st.st_size, now, reason, st.st_mtime),
+                )
+                version = VersionRow(cur.lastrowid, file_id, str(path), blob, st.st_size, now, reason,
+                                     app or "", st.st_mtime)
+            self.db.commit()
+        if version is None:
             # same content as the newest copy (e.g. renamed, or only the date changed)
             if kind == "file":
                 target = self.cloud_target(path)
                 if target is not None and not target.exists():
                     self.mirror_to_cloud(path, dest)
             return None
-        with self.lock:
-            cur = self.db.execute(
-                "INSERT INTO versions(file_id, blob, size, backed_up_at, reason, saved_at) VALUES(?,?,?,?,?,?)",
-                (file_id, blob, st.st_size, now, reason, st.st_mtime),
-            )
-            self.db.commit()
-            version = VersionRow(cur.lastrowid, file_id, str(path), blob, st.st_size, now, reason, app or "",
-                                 st.st_mtime)
-
         tp = self.thumb_path(blob)
         if not tp.exists():
             thumbs.make_thumbnail(dest, tp)
@@ -406,34 +409,51 @@ class Vault:
             ).fetchone()[0]
         return {"files": files, "versions": versions, "bytes": size}
 
-    # ---------- restoring ----------
-    def restore(self, version_id: int, target: str | Path | None = None) -> Path:
-        """Put a version back. Whatever is at the target now is backed up first."""
-        v = self.get_version(version_id)
-        log.info("Restore requested: version %s of %s", version_id, v.path if v else "?")
-        if v is None:
-            raise ValueError("version not found")
-        target = Path(target) if target else Path(v.path)
-        if target.exists():
-            self.backup_file(target, reason="before restore")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f".{target.name}.artsafe-restore")
-        shutil.copyfile(self._blob_file(v), tmp)
-        os.replace(tmp, target)
-        self.backup_file(target, reason="restored")
-        return target
+    def limit_reached(self, used_bytes: int | None = None) -> bool:
+        limit = self.cfg.max_vault_gb
+        if limit <= 0:
+            return False
+        if used_bytes is None:
+            used_bytes = self.stats()["bytes"]
+        return used_bytes >= limit * 1024**3 or self.last_limit_hit == limit
 
-    def save_copy(self, version_id: int, dest: str | Path) -> Path:
-        v = self.get_version(version_id)
-        if v is None:
-            raise ValueError("version not found")
-        dest = Path(dest)
-        if dest.exists():
-            self.backup_file(dest, reason="before restore")  # in case she picked an existing file
-        tmp = dest.with_name(f".{dest.name}.artsafe-copy")
-        shutil.copyfile(self._blob_file(v), tmp)
-        os.replace(tmp, dest)
-        return dest
+    # ---------- restoring ----------
+    def restore(self, version_id: int | VersionRow, target: str | Path | None = None) -> Path:
+        """Put a version back. Whatever is at the target now is backed up first."""
+        return self._recover(version_id, target, restore=True)
+
+    def save_copy(self, version_id: int | VersionRow, dest: str | Path) -> Path:
+        return self._recover(version_id, dest, restore=False)
+
+    def _recover(self, selected: int | VersionRow, target: str | Path | None, restore: bool) -> Path:
+        # A dialog can outlive a cleanup. SQLite can even reuse an old row ID.
+        # Keep cleanup and relocation out until the selected bytes are safely copied.
+        with self.lock:
+            expected = selected if isinstance(selected, VersionRow) else None
+            vid = expected.id if expected else selected
+            v = self.get_version(vid)
+            log.info("%s requested: version %s of %s", "Restore" if restore else "Save copy", vid,
+                     expected.path if expected else v.path if v else "?")
+            if v is None or (expected and v != expected):
+                raise VersionUnavailable("This version is no longer listed or the file moved. "
+                                         "The list has been refreshed. Please check the remaining copies.")
+            if not self._blob_file(v).is_file():
+                raise VersionUnavailable("The backup file is missing or inaccessible. "
+                                         "Check the backup drive or try another version.")
+            dest = Path(target) if target is not None else Path(v.path)
+            if dest.exists():
+                self.backup_file(dest, reason="before restore")
+            if restore:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f".{uuid.uuid4().hex}.artsafe-restore")
+            try:
+                shutil.copyfile(self._blob_file(v), tmp)
+                os.replace(tmp, dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+            if restore:
+                self.backup_file(dest, reason="restored")
+            return dest
 
     def free_space_ok(self, incoming: int = 0) -> bool:
         try:
@@ -496,6 +516,8 @@ class Vault:
         for deleted in (False, True):
             for f in self.list_files(deleted=deleted):
                 target = self.cloud_target(f.path)
+                if target is None:
+                    return copied
                 src = self.blob_path(f.latest_blob, Path(f.path).suffix)
                 try:
                     if target.exists() and target.stat().st_size == src.stat().st_size:
@@ -512,56 +534,69 @@ class Vault:
         now = now or time.time()
         day = 86400
         cfg = self.cfg
-        drop: list[int] = []
-        with self.lock:
-            files = self.db.execute("SELECT id, deleted_at, kind FROM files").fetchall()
-            for file_id, deleted_at, kind in files:
+        recent = now - max(1, cfg.keep_all_days) * day
+        drop: dict[int, tuple[str, str, float]] = {}
+        protected: set[str] = set()
+        candidates: dict[str, list[tuple[int, str, float]]] = {}
+        sizes: dict[str, int] = {}
+        cap = cfg.max_vault_gb * 1024**3
+        with self.lock, self.db:
+            files = self.db.execute("SELECT id, deleted_at, kind, path FROM files").fetchall()
+            for file_id, deleted_at, kind, path in files:
                 vs = self.db.execute(
-                    "SELECT id, backed_up_at FROM versions WHERE file_id=? ORDER BY backed_up_at DESC, id DESC",
+                    "SELECT id, backed_up_at, blob, size FROM versions WHERE file_id=? "
+                    "ORDER BY backed_up_at DESC, id DESC",
                     (file_id,),
                 ).fetchall()
-                if kind == "autosave":
-                    drop.extend(vid for vid, t in vs if now - t > cfg.keep_autosave_days * day)
-                    continue
-                if deleted_at and now - deleted_at > cfg.keep_deleted_days * day:
-                    drop.extend(v[0] for v in vs)
-                    continue
                 seen_days: set[str] = set()
-                for i, (vid, t) in enumerate(vs):
+                for i, (vid, t, blob, size) in enumerate(vs):
                     age = now - t
-                    if i == 0 or age < cfg.keep_all_days * day:
+                    # The prior copy may be years old when a drawing is overwritten.
+                    # Start its recovery window when the replacement arrived.
+                    keep = i == 0 or vs[i - 1][1] > recent
+                    reason = ""
+                    if kind == "autosave":
+                        if age > cfg.keep_autosave_days * day:
+                            reason = "auto-save expired"
+                    elif deleted_at and now - deleted_at > cfg.keep_deleted_days * day:
+                        reason = "deleted file expired"
+                    elif i and t <= recent:
+                        d = datetime.fromtimestamp(t).date().isoformat()
+                        if not keep:
+                            if age >= cfg.keep_daily_days * day:
+                                reason = "history expired"
+                            elif d in seen_days:
+                                reason = "daily retention"
+                        seen_days.add(d)
+                    if reason:
+                        drop[vid] = (reason, path, t)
                         continue
-                    if age < cfg.keep_daily_days * day:
-                        d = datetime.fromtimestamp(t).strftime("%Y-%m-%d")
-                        if d not in seen_days:
-                            seen_days.add(d)
-                            continue
-                    drop.append(vid)
-            self._delete_versions(drop)
+                    if cap > 0:
+                        sizes[blob] = size
+                        if keep:
+                            protected.add(blob)
+                        else:
+                            candidates.setdefault(blob, []).append((vid, path, t))
 
-            if cfg.max_vault_gb and cfg.max_vault_gb > 0:
-                cap = cfg.max_vault_gb * 1024**3
-                extra = self.db.execute(
-                    """SELECT v.id FROM versions v
-                       WHERE v.id NOT IN (
-                         SELECT (SELECT id FROM versions WHERE file_id=f.id
-                                 ORDER BY backed_up_at DESC, id DESC LIMIT 1) FROM files f)
-                       ORDER BY v.backed_up_at ASC"""
-                ).fetchall()
-                for (vid,) in extra:
-                    if self.stats()["bytes"] <= cap:
+            # Deleting one reference to shared content saves no space. Only consider
+            # blobs with no protected references, oldest last use first.
+            used = sum(sizes.values())
+            self.last_limit_hit = cap / 1024**3 if 0 < cap <= used else 0
+            if cap > 0 and used > cap:
+                eligible = candidates.keys() - protected
+                for blob in sorted(eligible, key=lambda b: max(row[2] for row in candidates[b])):
+                    if used <= cap:
                         break
-                    self._delete_versions([vid])
-                    drop.append(vid)
-
+                    for vid, path, t in candidates[blob]:
+                        drop[vid] = ("size limit", path, t)
+                    used -= sizes[blob]
+            self.db.executemany("DELETE FROM versions WHERE id=?", ((vid,) for vid in drop))
             self.db.execute("DELETE FROM files WHERE id NOT IN (SELECT DISTINCT file_id FROM versions)")
-            self.db.commit()
+        for vid, (reason, path, t) in drop.items():
+            log.info("Removed version %s of %s (backed up %s, reason: %s)", vid, path,
+                     datetime.fromtimestamp(t), reason)
         self._collect_garbage()
         return len(drop)
-
-    def _delete_versions(self, ids: list[int]) -> None:
-        for vid in ids:
-            self.db.execute("DELETE FROM versions WHERE id=?", (vid,))
 
     def _collect_garbage(self, grace: float | None = None) -> None:
         cutoff = time.time() - (GC_GRACE_SECONDS if grace is None else grace)
@@ -635,11 +670,16 @@ class Vault:
 
     def _forget(self, ids: list[int]) -> None:
         """Drop these files' backups from the index, then free the copies nothing else uses."""
-        with self.lock:
+        with self.lock, self.db:
+            removed = []
             for i in ids:
+                removed.extend(self.db.execute(
+                    "SELECT v.id, f.path FROM versions v JOIN files f ON f.id=v.file_id WHERE f.id=?", (i,)
+                ))
                 self.db.execute("DELETE FROM versions WHERE file_id=?", (i,))
                 self.db.execute("DELETE FROM files WHERE id=?", (i,))
-            self.db.commit()
+        for vid, path in removed:
+            log.info("Removed version %s of %s (reason: user requested backup removal)", vid, path)
         self._collect_garbage(grace=0)  # unreferenced on purpose: free the space right away
 
     # ---------- moving to another folder / drive ----------

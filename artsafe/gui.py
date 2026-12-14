@@ -27,7 +27,7 @@ from .config import APP_NAME, Config, detect_cloud_folders
 from .photoshop import APP_LABEL as SNAPSHOT_APP, Snapshotter, display_name
 from .recovery import describe, find_sources
 from .engine import Engine
-from .vault import DiskFull, FileRow, Vault, VersionRow
+from .vault import DiskFull, FileRow, Vault, VersionRow, VersionUnavailable
 
 ACCENT = "#6C4CF1"
 
@@ -251,6 +251,7 @@ def set_start_with_windows(enabled: bool) -> None:
 # ---------- engine -> UI bridge ----------
 class Bridge(QObject):
     backed_up = Signal(object)
+    cleaned_up = Signal()
     deleted = Signal(object)
     status = Signal(str)
     snapshot_done = Signal(str)
@@ -259,7 +260,7 @@ class Bridge(QObject):
 
 
 class _Mover(QObject):
-    progress = Signal(int, int)
+    progress = Signal(object, object)  # byte counts can exceed Qt's 32-bit int
     finished = Signal(bool, str)
 
 
@@ -433,7 +434,9 @@ class FilesPage(QWidget):
             else:
                 self.empty.setText("No backups yet.\n\nAdd the folders you work in under Settings, and ArtSafe will start protecting them.")
         if select:
+            self.list.blockSignals(True)
             self.list.setCurrentItem(select)
+            self.list.blockSignals(False)
             self.list.verticalScrollBar().setValue(scroll)
             self._load_versions(select.data(Qt.UserRole), keep_selection=True)
         elif has:
@@ -447,7 +450,7 @@ class FilesPage(QWidget):
     def _load_versions(self, f: FileRow | None, keep_selection: bool = False) -> None:
         prev_version = None
         if keep_selection and self.versions.currentItem():
-            prev_version = self.versions.currentItem().data(Qt.UserRole).id
+            prev_version = self.versions.currentItem().data(Qt.UserRole)
         self.current = f
         self._show_detail(f)
         if not f:
@@ -469,11 +472,15 @@ class FilesPage(QWidget):
             item.setData(Qt.UserRole, v)
             item.setSizeHint(QSize(0, 58))
             self.versions.addItem(item)
-            if v.id == prev_version:
+            if v == prev_version:
                 target = item
         self.versions.blockSignals(False)
         if target:
             self.versions.setCurrentItem(target)
+        elif prev_version:
+            self.preview.setText("That version is no longer listed. Select another copy below.")
+            self.restore_btn.setEnabled(False)
+            self.copy_btn.setEnabled(False)
         else:
             self.versions.setCurrentRow(1 if self.versions.count() > 1 and not self.deleted else 0)
 
@@ -501,6 +508,7 @@ class FilesPage(QWidget):
             self.preview.setPixmap(pm.scaled(box.width() - 20, box.height() - 20,
                                              Qt.KeepAspectRatio, Qt.SmoothTransformation))
         is_current = self.versions.row(item) == 0 and not self.deleted
+        self.copy_btn.setEnabled(True)
         self.restore_btn.setEnabled(not is_current)
         self.restore_btn.setToolTip("This is already the current version." if is_current else "")
 
@@ -531,8 +539,13 @@ class FilesPage(QWidget):
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            target = self.vault.restore(v.id)
+            target = self.vault.restore(v)
             log.info("Restored %s", target)
+        except VersionUnavailable as e:
+            QApplication.restoreOverrideCursor()
+            self.refresh()
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
         except PermissionError:
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(self, APP_NAME,
@@ -576,7 +589,11 @@ class FilesPage(QWidget):
         if not dest:
             return
         try:
-            self.vault.save_copy(v.id, dest)
+            self.vault.save_copy(v, dest)
+        except VersionUnavailable as e:
+            self.refresh()
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
         except Exception as e:
             log.exception("Save a copy failed")
             QMessageBox.warning(self, APP_NAME, f"Couldn't save the copy:\n{e}")
@@ -781,7 +798,11 @@ class AutosavesPage(QWidget):
         if not dest:
             return
         try:
-            self.vault.save_copy(v.id, dest)
+            self.vault.save_copy(v, dest)
+        except VersionUnavailable as e:
+            self.refresh()
+            QMessageBox.warning(self, APP_NAME, str(e))
+            return
         except Exception as e:
             log.exception("Saving recovered work failed")
             QMessageBox.warning(self, APP_NAME, f"Couldn't save it:\n{e}")
@@ -791,6 +812,7 @@ class AutosavesPage(QWidget):
 
 class SettingsPage(QWidget):
     changed = Signal()
+    retention_changed = Signal()
 
     def __init__(self, cfg: Config, vault: Vault):
         super().__init__()
@@ -901,8 +923,17 @@ class SettingsPage(QWidget):
         form.addRow("Keep every saved version for", self.keep_all)
         form.addRow("After that, keep one per day for", self.keep_daily)
         form.addRow("Keep deleted files for", self.keep_deleted)
-        form.addRow("Maximum backup size", self.max_gb)
-        note = QLabel("The newest copy of every file is always kept, whatever these limits say.")
+        limit_row = QHBoxLayout()
+        limit_row.addWidget(self.max_gb)
+        remove_limit = QPushButton("Remove size limit")
+        remove_limit.clicked.connect(lambda: self.max_gb.setValue(0))
+        limit_row.addWidget(remove_limit)
+        limit_row.addStretch(1)
+        form.addRow("Backup size target", limit_row)
+        note = QLabel("ArtSafe keeps each file’s newest copy and protects the previous copy for the full "
+                      "“Keep every saved version” period after an overwrite. Backups can exceed the target "
+                      "to keep recent work safe. Older history may be removed early to save space.")
+        note.setWordWrap(True)
         note.setObjectName("muted")
         form.addRow(note)
         for w in (self.keep_all, self.keep_daily, self.keep_deleted, self.max_gb):
@@ -969,6 +1000,10 @@ class SettingsPage(QWidget):
         orow.addWidget(open_vault)
         sl.addLayout(lrow)
         sl.addLayout(orow)
+        self.limit_warning = QLabel()
+        self.limit_warning.setWordWrap(True)
+        self.limit_warning.setStyleSheet("color:#8a5300; background:#fff4d6; padding:8px;")
+        sl.addWidget(self.limit_warning)
         outer.insertWidget(2, sg)
         self.load()
 
@@ -1028,6 +1063,15 @@ class SettingsPage(QWidget):
         self.usage.setText(
             f"Backups use {fmt_size(s['bytes'])} · {s['files']} files · {s['versions']} versions"
         )
+        warning = ""
+        if self.vault.limit_reached(s["bytes"]):
+            warning = (f"Your {self.cfg.max_vault_gb:g} GB target was reached. Older versions can be lost early. "
+                       "Raise or remove the size target under “How long to keep old versions” below.")
+        elif self.cfg.retired_limit_gb:
+            warning = (f"Backups reached the old {self.cfg.retired_limit_gb:g} GB limit. "
+                       "ArtSafe turned it off to preserve history. The free disk space safeguard is still on.")
+        self.limit_warning.setText(warning)
+        self.limit_warning.setVisible(bool(warning))
         try:
             free = shutil.disk_usage(self.cfg.vault_dir).free
         except OSError:
@@ -1113,9 +1157,12 @@ class SettingsPage(QWidget):
         self.cfg.keep_all_days = self.keep_all.value()
         self.cfg.keep_daily_days = max(self.keep_daily.value(), self.keep_all.value())
         self.cfg.keep_deleted_days = self.keep_deleted.value()
-        self.cfg.max_vault_gb = self.max_gb.value()
+        if self.cfg.max_vault_gb != self.max_gb.value():
+            self.cfg.retired_limit_gb = 0
+            self.cfg.max_vault_gb = self.max_gb.value()
         self.cfg.keep_autosave_days = self.keep_autosave.value()
         self._save(reload_engine=False)
+        self.retention_changed.emit()
 
     def _images_changed(self, on: bool) -> None:
         self.cfg.include_images = on
@@ -1183,6 +1230,8 @@ class MainWindow(QMainWindow):
         self.resize(1180, 760)
         self.thumbs = Thumbs(vault)
         self._quitting = False
+        self._limit_reached = vault.limit_reached()
+        self._warned_limit = False
         self._told_about_tray = False
 
         root = QWidget()
@@ -1204,7 +1253,7 @@ class MainWindow(QMainWindow):
         self.status = QLabel()
         self.status.setObjectName("status")
         self.status.setCursor(Qt.PointingHandCursor)
-        self.status.mousePressEvent = lambda e: self.go_settings() if self.engine.disk_full else None
+        self.status.mousePressEvent = lambda e: self.go_settings()
         self.status.setWordWrap(True)
         self.activity = QLabel()
         self.activity.setObjectName("muted")
@@ -1224,6 +1273,7 @@ class MainWindow(QMainWindow):
         self.deleted_page = FilesPage(vault, self.thumbs, deleted=True)
         self.settings_page = SettingsPage(cfg, vault)
         self.settings_page.changed.connect(self._settings_changed)
+        self.settings_page.retention_changed.connect(self.refresh_all)
         settings_scroll = QScrollArea()
         settings_scroll.setWidgetResizable(True)
         settings_scroll.setWidget(self.settings_page)
@@ -1239,6 +1289,7 @@ class MainWindow(QMainWindow):
         self._refresh_timer.timeout.connect(self.refresh_all)
         bridge.backed_up.connect(lambda _: self._refresh_timer.start())
         bridge.deleted.connect(lambda _: self._refresh_timer.start())
+        bridge.cleaned_up.connect(self.refresh_all)
         bridge.status.connect(self._activity)
         self._update_status()
 
@@ -1404,6 +1455,13 @@ class MainWindow(QMainWindow):
             page.refresh()
         else:
             self.settings_page.update_usage()
+        self._limit_reached = self.vault.limit_reached()
+        if self._limit_reached and not self._warned_limit and hasattr(self, "tray"):
+            self.tray.showMessage(
+                APP_NAME, f"Backups reached the {self.cfg.max_vault_gb:g} GB target. "
+                "Older versions may be removed early. Raise or remove the target in Settings.",
+                QSystemTrayIcon.Warning, 10000)
+        self._warned_limit = self._limit_reached
         self._update_status()
 
     def _activity(self, msg: str) -> None:
@@ -1421,6 +1479,9 @@ class MainWindow(QMainWindow):
         if self.engine.disk_full:
             text, bg, fg = ("⛔  Disk almost full: backups paused. Click here to move backups "
                             "to another drive."), "#fde8e8", "#9b1c1c"
+        elif self._limit_reached:
+            text, bg, fg = (f"⚠️  {self.cfg.max_vault_gb:g} GB target reached. Older versions may be "
+                            "removed early. Click for Settings.", "#fff4d6", "#8a5300")
         elif not self.cfg.watched_folders:
             text, bg, fg = "⚠️  Not protecting anything yet. Add a folder in Settings.", "#fff4e0", "#8a5300"
         elif len(folders) < len(self.cfg.watched_folders):
@@ -1517,11 +1578,15 @@ def run(argv: list[str]) -> int:
     if not wait_for_backup_drive(cfg):
         return 0
     vault = Vault(cfg)
+    retired_limit = cfg.review_legacy_limit(vault.stats()["bytes"])
+    if retired_limit:
+        log.info("Disabled exhausted legacy size limit of %s GB to preserve history", cfg.retired_limit_gb)
     bridge = Bridge()
     engine = Engine(cfg, vault,
                     on_backup=bridge.backed_up.emit,
                     on_deleted=bridge.deleted.emit,
-                    on_status=bridge.status.emit)
+                    on_status=bridge.status.emit,
+                    on_cleanup=bridge.cleaned_up.emit)
     win = MainWindow(cfg, vault, engine, bridge)
     snapshotter = Snapshotter(cfg, vault, on_backup=bridge.backed_up.emit, on_status=bridge.status.emit)
     win.autosaves_page.snapshotter = snapshotter
@@ -1737,7 +1802,11 @@ def run(argv: list[str]) -> int:
     snapshotter.start()
     upd.start()
     report_update_result("--updated" in argv)
-    if "--updated" in argv:
+    if retired_limit:
+        QTimer.singleShot(1500, lambda: tray.showMessage(
+            APP_NAME, f"ArtSafe turned off the full {cfg.retired_limit_gb:g} GB backup limit to keep your history. "
+            "The free disk space safeguard is still on. See Settings for details.", make_icon(), 10000))
+    elif "--updated" in argv:
         QTimer.singleShot(1500, lambda: tray.showMessage(
             APP_NAME, f"ArtSafe was updated to version {__version__}.", make_icon(), 5000))
 
